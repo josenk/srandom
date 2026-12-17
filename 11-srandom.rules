@@ -1,6 +1,16 @@
 #
-#  Use the following to "replace /dev/urandom
+#  srandom 3.x is a DETERMINISTIC (reproducible) generator.
 #
-ACTION=="add", KERNEL=="srandom", MODE="0664", RUN+="/bin/bash -c '/usr/bin/srandom set'"
-ACTION=="change", KERNEL=="srandom", MODE="0664", RUN+="/bin/bash -c '/usr/bin/srandom set'"
+#  The driver owns the node mode (write_mode module parameter, default
+#  0664 = owner/group rw, others read), so udev must NOT force a MODE here.
+#
+#  A normal "make install" does nothing on module load: /dev/urandom is
+#  left alone and the stream starts at the public default seed 0.
+#
+#  If /etc/srandom.seed exists (created by "make install-insecure"), the
+#  autoseed action re-applies that secret seed and restores the
+#  /dev/urandom link, so an insecure install survives reboots and module
+#  reloads.  Without that file, autoseed is a no-op.
+#
+ACTION=="add|change", KERNEL=="srandom", RUN+="/bin/bash -c '/usr/bin/srandom autoseed'"
 ACTION=="remove", KERNEL=="srandom", RUN+="/bin/bash -c '/usr/bin/srandom default'"

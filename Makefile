@@ -27,13 +27,12 @@ sign-module:
 			CERT_KEY="/usr/src/kernel-keys/signing_key.x509"; \
 		fi; \
 		if [ -n "$$SIGN_FILE_SCRIPT" ] && [ -n "$$PRIV_KEY" ] && [ -f "$$PRIV_KEY" ] && [ -f "$$CERT_KEY" ]; then \
+			SUDO=""; \
 			if [ ! -r "$$PRIV_KEY" ]; then \
-				echo "Error: Cannot read private key file $$PRIV_KEY"; \
-				echo "Please run: sudo chmod 600 $$PRIV_KEY && sudo chown root:root $$PRIV_KEY"; \
-				echo "And run make with: sudo make"; \
-				exit 1; \
+				echo "Private key $$PRIV_KEY is not readable by $$(id -un); using sudo for signing."; \
+				SUDO="sudo"; \
 			fi; \
-			$$SIGN_FILE_SCRIPT sha256 $$PRIV_KEY $$CERT_KEY ./$(TARGET_MODULE).ko; \
+			$$SUDO $$SIGN_FILE_SCRIPT sha256 $$PRIV_KEY $$CERT_KEY ./$(TARGET_MODULE).ko || exit 1; \
 			echo "Module signed successfully."; \
 		else \
 			echo "Warning: Kernel signing keys not found. Module will not be signed."; \
@@ -157,12 +156,45 @@ install:
 	depmod
 	udevadm trigger
 	@echo "Install Success."
+	@echo ""
+	@echo "NOTE: $(TARGET_MODULE) 3.x is DETERMINISTIC (reproducible) PRNG."
+	@echo "      Seed it yourself (echo __SOME_NUMBER__ > /dev/srandom) or,"
+	@echo "      (echo \$${RANDOM}\$${RANDOM}\$${RANDOM} > /dev/srandom) if you"
+	@echo "      understand the risks and want a high speed PRNG."
+
+install-insecure: install
+	@echo ""
+	@echo "############################################################"
+	@echo "# WARNING: install-insecure links /dev/urandom to /dev/$(TARGET_MODULE),"
+	@echo "# a DETERMINISTIC generator.  A one-time random seed is generated"
+	@echo "# from /dev/urandom and stored in /etc/$(TARGET_MODULE).seed (mode 600)."
+	@echo "#"
+	@echo "# This is NOT suitable for production cryptographic keys, tokens or secrets."
+	@echo "############################################################"
+	@echo ""
+	@if [ "$$(id -u)" -ne 0 ]; then \
+		echo "install-insecure requires root.  Run: sudo make install-insecure"; \
+		exit 1; \
+	fi
+	@if [ ! -c /dev/$(TARGET_MODULE) ]; then \
+		echo "/dev/$(TARGET_MODULE) not present.  Run 'make load' first, then retry."; \
+		exit 1; \
+	fi
+	@SEED=$$(od -A n -t u8 -N 8 /dev/urandom | tr -d ' '); \
+	echo "$$SEED" > /etc/$(TARGET_MODULE).seed; \
+	chmod 600 /etc/$(TARGET_MODULE).seed; \
+	echo "$$SEED" > /dev/$(TARGET_MODULE); \
+	/usr/bin/$(TARGET_MODULE) set; \
+	echo "Random seed $$SEED saved to /etc/$(TARGET_MODULE).seed and applied to /dev/$(TARGET_MODULE)."
 
 uninstall:
 	rm -f /lib/modules/$(shell uname -r)/kernel/drivers/$(TARGET_MODULE)/$(TARGET_MODULE).ko
 	rm -f /etc/udev/rules.d/11-$(TARGET_MODULE).rules
 	rm -f /etc/modules-load.d/$(TARGET_MODULE).conf
+	rm -f /etc/$(TARGET_MODULE).seed
 	depmod
 	rm -f /usr/bin/$(TARGET_MODULE)
 	@test -c /dev/srandom|| echo "Reboot required to complete uninstall."
+	@echo "If you ran install-insecure, restore the system PRNG with:"
+	@echo "    sudo /usr/bin/srandom default"
 	@echo "Uninstalled."

@@ -22,17 +22,10 @@ export PATH
 
 
 is_mod_loaded(){
-    lsmod |grep -q srandom 
+    lsmod |grep -q srandom
     return $?
 }
 
-is_srandom_OK(){
-    if [ `dd if=/dev/srandom count=4 bs=2k 2>/dev/null|hexdump -ve '4/2 "%02X " "\n"'|sort|uniq|wc -l` -eq 1024 ];then
-      return 0
-    else
-      return 1
-    fi
-}
 
 is_linked(){
     S=`ls -i /dev/srandom|awk '{print $1}'`
@@ -45,43 +38,79 @@ is_linked(){
 
 }
 
+do_link(){
+    if is_linked >/dev/null; then
+        restorecon /dev/urandom >/dev/null 2>1
+        return 0
+    fi
+    if [ ! -f /dev/urandom.orig ];then
+        mv /dev/urandom /dev/urandom.orig
+    fi
+    ln /dev/srandom /dev/urandom
+    chcon system_u:object_r:urandom_device_t:s0 /dev/srandom >/dev/null 2>1
+}
 
 
 case "$1" in
   set)
     if is_mod_loaded >/dev/null; then
-      if is_linked >/dev/null; then
-        restorecon /dev/urandom >/dev/null 2>1
-        exit 0
-      else
-	if [ ! -f /dev/urandom.orig ];then
-          mv /dev/urandom /dev/urandom.orig
-	fi
-        ln /dev/srandom /dev/urandom
-        chcon system_u:object_r:urandom_device_t:s0 /dev/srandom >/dev/null 2>1
-      fi
+      do_link
     else
       echo "Module not loaded"
     fi
     ;;
 
+  autoseed)
+    # Invoked by the udev rule on every srandom add/change event.
+    # Does nothing on a normal install.  If /etc/srandom.seed exists
+    # (created by "make install-insecure"), re-apply that seed and
+    # restore the /dev/urandom link so the insecure setup survives
+    # reboots and module reloads.
+    if is_mod_loaded >/dev/null && [ -r /etc/srandom.seed ]; then
+        SEED=$(cat /etc/srandom.seed)
+        if [ -n "$SEED" ]; then
+            do_link
+            echo "$SEED" > /dev/srandom
+        fi
+    fi
+    ;;
+
+  seed)
+    # srandom seed <value>   (decimal, 0x hex, or text command passthrough)
+    if [ -z "$2" ]; then
+        echo "usage: $0 seed <value>" >&2
+        exit 1
+    fi
+    echo "$2" > /dev/srandom
+    ;;
+
+  pos)
+    # srandom pos <bytes>    (POSITION value in bytes; matches "POSITION" in /proc/srandom)
+    if [ -z "$2" ]; then
+        echo "usage: $0 pos <bytes>" >&2
+        exit 1
+    fi
+    echo "POS $2" > /dev/srandom
+    ;;
+
+  rewind)
+    echo "REWIND" > /dev/srandom
+    ;;
+
   default)
-    rm -f /dev/urandom 
-    mknod -m 444 /dev/urandom c 1 9 
+    rm -f /dev/urandom
+    mknod -m 444 /dev/urandom c 1 9
     restorecon /dev/urandom >/dev/null 2>1
     ;;
   status)
     if is_mod_loaded >/dev/null; then
       echo "Module loaded"
     else
-      echo "Module not loaded" 
+      echo "Module not loaded"
     fi
     if [ -c /dev/srandom ];then
-      if is_srandom_OK >/dev/null; then
-        echo "srandom is functioning correctly"
-      else
-        echo "srandom FAILED to generate random numbers"
-      fi
+      # No read test here: reading /dev/srandom would bump the stream
+      # position, so status must be non-invasive.  Use /proc/srandom (below).
       if is_linked >/dev/null; then
         echo "/dev/urandom is LINKED to /dev/srandom (system is using srandom)"
       else
@@ -97,13 +126,27 @@ case "$1" in
     echo
     echo "Usage"
     echo
-    echo "/usr/bin/srandom [set|default|status]"
+    echo "/usr/bin/srandom [set|default|status|autoseed|seed|pos|rewind|help]"
     echo
-    echo "   set - Set /dev/srandom as the system PRNG (/dev/urandom)."
+    echo "   set - Link /dev/srandom as the system PRNG (/dev/urandom)."
+    echo "         NOTE: srandom 3.x is DETERMINISTIC; its default (seed 0)"
+    echo "         stream is public. Only link it after seeding the module"
+    echo "         with a secret value (see 'make install-insecure')."
     echo
     echo "   default - Use the built-in PRNG as the system /dev/urandom."
     echo
     echo "   status - Display status of srandom module."
+    echo
+    echo "   seed <value> - Set the seed (decimal or 0x hex)."
+    echo "                 Example: srandom seed 42"
+    echo
+    echo "   pos <bytes> - Set the stream position, in bytes."
+    echo "                 Example: srandom pos 1048576    (skip the first 1 MiB)"
+    echo
+    echo "   rewind - Reset the stream position to 0 (same seed)."
+    echo
+    echo "   autoseed - Internal: re-apply /etc/srandom.seed if present"
+    echo "              (called by the udev rule on module load)."
     echo
     echo "   help - Display this message"
     echo

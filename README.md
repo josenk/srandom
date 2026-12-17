@@ -1,29 +1,16 @@
 Introduction
 ------------
-srandom is a Linux kernel module that can be used like the built-in /dev/urandom & /dev/random device files.  In the standard mode (ChaCha8) it is about 20%-40% faster than built-in urandom and should be secure enough for crypto.  In ultra high speed mode it is about 500% faster (5x faster) than the built-in urandom generator.  YMWV depending on hardware and software configuration.  It should compile and install on any Linux 3.17+ kernel.  Both ChaCha8 and (UHS)XorShift pass all the randomness tests using dieharder.
+srandom is a Linux kernel module that exposes a `/dev/random`-style character device through the misc interface.  It should compile and install on any Linux 3.17+ kernel.
 
-Version 2.1.0 introduces some performance improvements including the upgraded Xoshiro256++ PRNG algorithm, per-buffer locking for better multi-core performance, atomic operations for reduced mutex overhead, and enhanced shuffle algorithms with 6 different mixing types.
+**Version 3.0.0 is a deterministic (reproducible) PRNG.**  The output stream is a pure function of **(seed, position)**:
 
-srandom was created as a performance improvement to the built-in PRNG /dev/urandom number generator.  I wanted a much faster random number generator to wipe ssd disks.  The UHS algorithm is many times faster than urandom, but still produces excellent random numbers that dieharder finds indistinguishable from true random numbers.  You can easily wipe multiple SSDs at the same time.
+  * The default seed is **0**.  There is no automatic seeding and no call to `get_random_bytes()` anywhere in the module.
+  * Write a seed (and optionally a start position) to `/dev/srandom` and the device emits that stream from there — exactly the same bytes, every time, on every machine.
+  * Rewind with `REWIND`, or jump to any byte offset (expressed in bytes, matching `POSITION` in `/proc/srandom`).
 
-The built-in __PRNG__ generators (/dev/random and /dev/urandom) use Chacha20 and are technically not flawed.  They are just very slow when compared to srandom.  __/dev/random and /dev/urandom are BOTH PRNG generators.__  
-  > https://www.2uo.de/myths-about-urandom/
-  ```
-  Truth is, when state-of-the-art hash algorithms are broken, or when state-of-the-art block ciphers are broken, it doesn't matter that you get “philosophically insecure” random numbers because of them. You've got nothing left to securely use them for anyway.
-  ```
+The intended use case is **high-throughput, reproducible random data, that still passes dieharder** for a single user or developer: test harnesses for applications that require random input, simulations, test-vector generation, SSD wipes, and dieharder runs where you want the ability to reproduce a run exactly.  Same seed + same position = same bytes, forever; a failing run can be bisected by recording its seed and position.
 
-What makes srandom a great PRNG generator?
-  * Higher speed vs the built-in random devices.
-  * It's configurable to use ChaCha8 or UHS(XorShift) depending on your use-case.
-  * ChaCha8 and UHS both pass Dieharder tests.
-  * Plug and play.
-
-
-Why do I need this?
--------------------
- * Use standard mode (ChaCha8) for any security type applications that rely heavily on random numbers.  For example, Apache SSL (Secure Socket Level), PGP (Pretty Good Privacy), VPN (Virtual Private Networks).  All types of Encryption, Password seeds, Tokens would rely on a source of random numbers.  There are many examples at https://www.random.org/testimonials/.
-
- * Use UHS for disk wiping or any application that does not involve crypto, or if you're not overly concerned about random numbers affecting security.
+> **WARNING: srandom 3.x is deliberately predictable. It is NOT cryptographically secure.**  Anyone who knows the seed and position can exactly reproduce every byte the device emits.  Never point crypto libraries, TLS, SSH host keys, session-token generators, or key derivation at this device (unless you are testing crypto libraries, TLS, SSH host keys, session-token generators, or key derivation).
 
 
 Compile and installation
@@ -51,51 +38,11 @@ To uninstall the kernel module from your system.
 
 Kernel Module Signing (Required for Secure Boot)
 ------------------------------------------------
-If your system has Secure Boot enabled or kernel module signature verification enforced, you'll need to sign the module before loading it. The build process automatically detects if signing is required and attempts to sign the module.
+If your system enforces module signatures, the module must be signed before loading.  The build detects this automatically and signs with keys in `/usr/src/kernel-keys/`; generate keys with `make generate-keys` if none exist.  All signing operations require root (`sudo make`).
 
-### Automatic Signing
-The Makefile will automatically attempt to sign the module during `make` if it detects that your kernel requires signed modules. It looks for existing signing keys in common locations.
+Options for Secure Boot systems: import the key to the MOK database (`make mok-import`, then enroll at reboot), import it to the kernel keyring (`make import-key`), or load with enforcement disabled (`sudo sysctl kernel.module_sig_enforce=0`).
 
-### Generate New Signing Keys
-If no signing keys are found, generate new ones:
-
-    make generate-keys
-
-This creates signing keys in `/usr/src/kernel-keys/` and generates both PEM and DER certificate formats.
-
-### Loading Signed Modules
-After building and signing, load the module normally:
-
-    make load
-
-If the load fails due to signature issues, the Makefile will provide specific solutions based on your system configuration.
-
-### Secure Boot Systems
-For systems with Secure Boot enabled, you have several options:
-
-1. **Import to Machine Owner Key (MOK) database** (recommended):
-   ```
-   make mok-import
-   ```
-   Then reboot and enroll the key when prompted by the MOK manager.
-
-2. **Import to kernel keyring**:
-   ```
-   make import-key
-   ```
-
-3. **Temporarily disable signature enforcement**:
-   ```
-   sudo sysctl kernel.module_sig_enforce=0
-   make load
-   ```
-
-### Troubleshooting Signature Issues
-- Check if signature verification failed: `dmesg | tail -10`
-- Force load (bypasses signature check): `make force-load`
-- Verify keys exist: `ls -la /usr/src/kernel-keys/`
-
-Note: All signing operations require root privileges. Use `sudo make` when building on systems with signing enforcement.
+If a load fails, check `dmesg | tail -10` for the reason, verify keys with `ls -la /usr/src/kernel-keys/`, or bypass the check with `make force-load`.
 
 
 Technical Details
@@ -103,195 +50,169 @@ Technical Details
 
 ### PRNG Algorithms
 
-**srandom v2.1.0** uses a combination of high-quality PRNG algorithms:
+**srandom v3.0.0** uses a combination of fast PRNG algorithms:
 
 - **wyhash64**: Fast 64-bit PRNG using 128-bit multiplication, passes BigCrush tests
-- **Xoshiro256++**: State-of-the-art 256-bit state PRNG from prng.di.unimi.it, successor to xoroshiro with improved performance
-- **LCG Fast**: Linear congruential generator for internal high-speed operations
-- **ChaCha8**: Stream cipher used for additional entropy mixing in standard mode
+- **Xoshiro256++**: State-of-the-art 256-bit state PRNG from prng.di.unimi.it, passes PractRand to 32 TiB and BigCrush
+- **LCG Fast**: Linear congruential generator used **exclusively as an internal mixer** — its bits never appear directly in the output stream
 
-### Enhanced Shuffle Algorithm
+There is one shared stream (no per-CPU state), guarded by a single mutex.
 
-The array shuffling system now includes **6 different mixing types** for maximum entropy:
+### Seed Expansion (ABI)
 
-0. **Element swapping** with optional byte swapping and bit reversal
-1. **32-bit word swapping** within 64-bit values  
-2. **16-bit word swapping** for finer granularity
-3. **8-bit byte swapping** for maximum bit diffusion
-4. **Rotation-based mixing** using left/right bit rotations (NEW)
-5. **XOR with rotated values** creating non-linear dependencies (NEW)
+A 64-bit seed is expanded into the full generator state with **SplitMix64**: four Xoshiro256++ words, then the wyhash64 word, then the LCG word, each drawn from SplitMix64 in that order.  An all-zero Xoshiro256++ state (which would be absorbing) is guarded against.  This expansion is documented ABI: the same seed must produce the same stream on every kernel version.
 
-Each shuffle operation randomly selects one of these 6 methods, ensuring unpredictable mixing patterns.
+### Per-Word Generation Formula
 
-### Performance Optimizations (v2.1.0)
+Each 64-bit output word is computed as:
 
-**Per-Buffer Locking**: Replaced global mutex with per-buffer mutexes, allowing parallel updates of different random number buffers on multi-core systems.
-
-**Atomic Operations**: Eliminated mutex overhead for simple counters (open counts) by using atomic operations, reducing lock contention.
-
-**Optimized Algorithms**: Upgraded from xoroshiro256** to Xoshiro256++ for better performance while maintaining excellent statistical quality.
-
-These optimizations improve performance on multi-core systems and reduce lock contention bottlenecks.
-
-
-Ultra High Speed Mode
----------------------
-This mode uses the optimized Xoshiro256++ and wyhash64 PRNGs with enhanced shuffle algorithms.  This mode performs much faster than ChaCha8, but still passes dieharder tests.  To enable this mode, set the following line in the source code before running make.
+```c
+m  = lcg_fast()                 /* internal mixer — never in output stream */
+x  = xoshiro256pp()             /* primary generator                       */
+w  = wyhash64()                 /* secondary generator                     */
+out = rotl(x, m & 63) ^ rotl(w, (m >> 32) & 63)
 ```
-#define ULTRA_HIGH_SPEED_MODE 1
+
+Bits 32–37 of the LCG (rather than bits 6–11) are used for the second rotation amount because the upper half of an LCG word has much longer bit-periods than the low half.
+
+### Performance
+
+**Single Shared Stream**: All readers share one stream so that output is a pure function of (seed, position) regardless of which CPU or process reads it.  Generation of one 1 KiB chunk happens under a mutex; `copy_to_user` runs with the lock released.
+
+**Allocation-Free Read Path**: No kernel allocation happens during `sdevice_read`; the 1 KiB stack chunk stays in L1 cache.  Control writes accept at most 128 bytes onto the stack; oversized or malformed writes are rejected with `-EINVAL`.
+
+**Cheap Seeking**: The generators can be fast-forwarded without producing output.  Measured cost is roughly **0.12 s per GiB** of stream skipped (~9 GiB/s), far faster than reading and discarding the same bytes.
+
+**Loud Status**: Seed and position changes are logged to the kernel log, and `/proc/srandom` always shows the current seed, position, and I/O counters.
+
+### Deterministic Control Interface (seed & position)
+
+You control the stream by writing to `/dev/srandom`.  The node mode defaults to `0664` (module parameter `write_mode`; widen with `insmod srandom.ko write_mode=0666`).  Writes of more than 128 bytes are rejected.
+
+**1. Bare number — set the seed, rewind:**
+
+```bash
+echo 42 > /dev/srandom               # decimal seed
+echo 0xdeadbeefcafe > /dev/srandom   # hex seed (0x prefix required)
 ```
+
+Values wrap modulo 2^64, so `2^64` and `0` give the same (default) stream.
+
+**2. Text commands — seed and/or position:**
+
+```bash
+echo "SEED 42" > /dev/srandom                      # seed, position reset to 0
+echo "SEED 42 POSITION:2097152" > /dev/srandom     # seed 42, start at byte 2 MiB
+echo "POSITION 2097152" > /dev/srandom             # keep seed, jump to byte 2 MiB
+echo "POS=512" > /dev/srandom                      # separator style (whitespace, ':' or '=')
+echo "REWIND" > /dev/srandom                       # position 0, same seed
+echo "STATUS" > /dev/srandom                       # no-op; see /proc/srandom
+```
+
+Syntax is case-insensitive.  **POSITION values are in bytes** so they line up 1:1 with `POSITION` and `Total bytes` in `/proc/srandom` and `srandom status`.  Any byte offset is addressable, down to a single byte (up to 1 TiB).
+
+**3. Raw binary seed — up to 64 bytes:**
+
+```bash
+head -c 32 /dev/urandom > /dev/srandom        # 9-64 raw bytes: SplitMix64 fold
+printf '\x2a' > /dev/srandom                  # 1-8 raw bytes: little-endian integer
+```
+
+Caveat: a raw seed that happens to be *entirely* printable ASCII is parsed as a text command instead.  With random bytes that is vanishingly rare; if it ever matters, use the hex form.
+
+**Reproducibility example:**
+
+```bash
+# start from byte 1 MiB of seed-1234's stream and grab 4 KiB
+echo "SEED 1234 POSITION:1048576" > /dev/srandom
+head -c 4096 /dev/srandom > part.bin
+
+# later: reproduce the exact same 4 KiB from scratch
+echo "REWIND" > /dev/srandom
+head -c 1048576 /dev/srandom | tail -c 4096 | cmp - part.bin && echo MATCH
+```
+
+The `/usr/bin/srandom` helper wraps the common commands:
+
+```bash
+srandom seed 42         # set seed
+srandom pos 1048576     # position 1 MiB (bytes)
+srandom rewind          # position 0
+srandom status          # show /proc/srandom (non-invasive: does not advance the stream)
+```
+
+All seed and position changes are logged to the kernel log (`dmesg | grep srandom`).
 
 
 Usage
 -----
-You can load the kernel module temporarily, or you can install the kernel module to be persistent on reboot.
-
-  * If you want to just test the kernel module, you should run "make load".  This will load the kernel module into the running kernel and create a /dev/srandom accessible to root only.   It can be removed with "make unload".   You can monitor the load process in /var/log/messages.
-  * When you run "make install", the srandom kernel module is moved to /usr/lib/modules/.../kernel/drivers/.  If you run "make load" or reboot, the kernel module will be loaded into the running kernel, but now will replace the /dev/urandom device file.  The old /dev/urandom device is renamed (keeping its inode number).  This allows any running process that had /dev/urandom to continue running without issues. All new requests for /dev/urandom will use the srandom kernel module.
-  * Once the kernel module is loaded, you can access the module information through the /proc filesystem. For example:
+  * "make load" loads the module into the running kernel and creates /dev/srandom with mode 0664 (owner/group write, others read-only; override with `write_mode` at load time).  "make unload" removes it.
+  * "make install" places the module in /usr/lib/modules/.../kernel/drivers/ and a udev rule in /etc/udev/rules.d/.  The module creates its own device, /dev/srandom. 
+  * If you deliberately want /dev/urandom hard-linked to /dev/srandom, run "make install-insecure".  This saves a one-time random seed to /etc/srandom.seed (mode 600, re-applied at boot) and hard-links /dev/urandom to /dev/srandom.  **WARNING: everything on this machine that asks for "random" numbers then gets a deliberately reproducible stream.  Never do this on a machine that needs real randomness.**
+  * Once loaded, stream state is visible via /proc:
 ```
 # cat /proc/srandom
 -----------------------:----------------------
 Device                 : /dev/srandom
-Module version         : 2.1.0 UHS (XorShift)
+Module version         : 3.0.0 DETERMINISTIC
+SEED                   : 0 (0x0)
+POSITION               : 0
 Current open count     : 3
 Total open count       : 42
-Total K bytes          : 38030518
+Total bytes            : 560
 -----------------------:----------------------
 Author                 : Jonathan Senkerik
 Website                : https://www.jintegrate.co
 github                 : https://github.com/josenk/srandom
-
 ```
-  * Use the /usr/bin/srandom tool to set srandom as the system PRNG, set the system back to default PRNG, or get the status.
-```
-# /usr/bin/srandom help
-
-# /usr/bin/srandom status
-Module loaded
-srandom is functioning correctly
-/dev/urandom is LINKED to /dev/srandom (system is using srandom)
-
-```
-  * To completely remove the srandom module, use "make uninstall".   Depending if there are processes accessing /dev/srandom, you may not be able to remove the module from the running kernel.   Try "make unload", if the module is busy, then a reboot is required.
+  * Control the stream by writing to /dev/srandom — see the control interface above.
+  * To remove the module completely, use "make uninstall" (this also removes /etc/srandom.seed if you used "make install-insecure").  If the module is busy, "make unload" may fail and a reboot is required.  After "make install-insecure", run "sudo /usr/bin/srandom default" to restore /dev/urandom.
 
 
 Testing & performance
 ---------------------
-A simple dd command to read from the /dev/srandom device will show performance of the generator.  The results below are typical from my system.  Of course, your performance will vary.
-
-
-The srandom number generator
+A simple dd read from the device shows generator throughput.  Typical result from the author's system; yours will vary.
 
 ```
-time dd if=/dev/srandom of=/dev/null count=64k bs=64k
-65536+0 records in
-65536+0 records out
-4294967296 bytes (4.3 GB, 4.0 GiB) copied, 1.88435 s, 2.3 GB/s
-
-real    0m1.886s
-user    0m0.004s
-sys     0m1.866s
+$ dd if=/dev/srandom of=/dev/null bs=64k count=1024k
+1048576+0 records in
+1048576+0 records out
+68719476736 bytes (69 GB, 64 GiB) copied, 20.1764 s, 3.4 GB/s
 ```
-
-
-The built-in urandom number generator (use /dev/urandom.orig if you did make install)
-
-```
-time dd if=/dev/urandom of=/dev/null count=64k bs=64k
-65536+0 records in
-65536+0 records out
-4294967296 bytes (4.3 GB, 4.0 GiB) copied, 9.75787 s, 440 MB/s
-
-real    0m9.760s
-user    0m0.015s
-sys     0m9.680s
-```
-
 
 Testing randomness
 ------------------
-The most important part of the random number device file is that it produces random/unpredictable numbers.  The golden standard of testing randomness is the dieharder test suite (http://www.phy.duke.edu/~rgb/General/dieharder.php).  The dieharder tool will easily detect flawed random number generators.   After you install dieharder, use the following command to put /dev/srandom through the battery of tests.
-
-NOTE: Being random includes the possibility of a test showing as "WEAK" or "FAILED"...  ie. If there's 0 percent chance a test could fail, that means it's not completely random.  With that in mind, if a test is repeatedly "FAILED" or "WEAK", then that is a problem, if it happened only once its OK/GOOD.
-
+The dieharder test suite (http://www.phy.duke.edu/~rgb/General/dieharder.php) is the golden standard of randomness testing.  After installing dieharder:
 
 ```
-dd if=/dev/srandom |dieharder -g 200 -f - -a
-
-#=============================================================================#
-#            dieharder version 3.31.1 Copyright 2003 Robert G. Brown          #
-#=============================================================================#
-   rng_name    |           filename             |rands/second|
-stdin_input_raw|                               -|  5.85e+07  |
-#=============================================================================#
-        test_name   |ntup| tsamples |psamples|  p-value |Assessment
-#=============================================================================#
-   diehard_birthdays|   0|       100|     100|0.81047982|  PASSED
-      diehard_operm5|   0|   1000000|     100|0.05511543|  PASSED
-  diehard_rank_32x32|   0|     40000|     100|0.01261989|  PASSED
-    diehard_rank_6x8|   0|    100000|     100|0.47316309|  PASSED
-   diehard_bitstream|   0|   2097152|     100|0.74346434|  PASSED
-        diehard_opso|   0|   2097152|     100|0.98820557|  PASSED
-        diehard_oqso|   0|   2097152|     100|0.38452940|  PASSED
-         diehard_dna|   0|   2097152|     100|0.23079735|  PASSED
-diehard_count_1s_str|   0|    256000|     100|0.35819763|  PASSED
-diehard_count_1s_byt|   0|    256000|     100|0.18753110|  PASSED
- diehard_parking_lot|   0|     12000|     100|0.29327315|  PASSED
-    diehard_2dsphere|   2|      8000|     100|0.35160725|  PASSED
-    diehard_3dsphere|   3|      4000|     100|0.49118105|  PASSED
-     diehard_squeeze|   0|    100000|     100|0.33775434|  PASSED
-        diehard_sums|   0|       100|     100|0.37711818|  PASSED
-        diehard_runs|   0|    100000|     100|0.54179533|  PASSED
-        diehard_runs|   0|    100000|     100|0.73976903|  PASSED
-       diehard_craps|   0|    200000|     100|0.66525469|  PASSED
-       diehard_craps|   0|    200000|     100|0.84537370|  PASSED
- marsaglia_tsang_gcd|   0|  10000000|     100|0.10708190|  PASSED
- marsaglia_tsang_gcd|   0|  10000000|     100|0.87071126|  PASSED
-         sts_monobit|   1|    100000|     100|0.30011393|  PASSED
-            sts_runs|   2|    100000|     100|0.91175959|  PASSED
-              <<<   etc...   >>>
+dd if=/dev/srandom | dieharder -g 200 -f - -a
 ```
 
+NOTE: Being random includes the possibility of a test showing as "WEAK" or "FAILED"...  If there's 0 percent chance a test could fail, that means it's not completely random.  A single "FAILED" or "WEAK" is OK; repeated failures indicate a problem.  Dieharder includes tests that sometimes produces false positives.  A typical run passes every test in the standard battery.
 
 
 How to manually configure your apps
 -----------------------------------
-  If you installed the kernel module to load on reboot, then you do not need to modify any applications to use the srandom kernel module.   It will be linked to /dev/urandom, so all applications will use it automatically.   However, if you do not want to link /dev/srandom to /dev/urandom, then you can configure your applications to use whichever device you want.   Here are a few examples....
-
-  Java:  Use the following command line argument to tell Java to use the new random device
-
-    -Djava.security.egd=file:///dev/srandom switch
-
-       or
-
-    -Djava.security.egd=file:/dev/./srandom
-
-  Java: To make the setting as default, add the following line to the configuration file. ($JAVA_HOME/jre/lib/security/java.security)
+— Java: use the command line argument `-Djava.security.egd=file:///dev/srandom`, or set it as the default in $JAVA_HOME/jre/lib/security/java.security:
 
     securerandom.source=file:/dev/./srandom
 
-
-  https: (Apache SSL), Configure /etc/httpd/conf.d/ssl.conf
+— Apache (/etc/httpd/conf.d/ssl.conf):
 
     SSLRandomSeed startup file:/dev/srandom 512
     SSLRandomSeed connect file:/dev/srandom 512
 
-
-  Postfix: Change the following line in /etc/postfix/main.cf
+— Postfix (/etc/postfix/main.cf):
 
     tls_random_source = dev:/dev/srandom
 
-
-  PHP: Change the following line in PHP config file.
+— PHP config:
 
     session.entropy_file = /dev/srandom
 
-
-  OpenLDAP:  Change the following line in /etc/openldap/slapd.conf
+— OpenLDAP (/etc/openldap/slapd.conf):
 
     TLSRandFile /dev/srandom
-
 
 
 Using /dev/srandom to wipe all data from your SSD disks.
@@ -300,8 +221,54 @@ Using /dev/srandom to wipe all data from your SSD disks.
 
 *** Replace /dev/sdXX with your disk device you want to wipe.
 
-
     dd if=/dev/srandom of=/dev/sdXX bs=64k
+
+
+Debugging
+---------
+srandom includes a runtime-configurable debug system.  No recompile is needed — debug output can be enabled and disabled while the module is loaded.  Output is controlled by a bitmask parameter; each bit enables a category of `KERN_DEBUG` messages visible in `dmesg` or `journalctl -k`.
+
+**Be careful enabling some of these DEBUG options as they can produce an enourmous amount of data and will block syslog**
+
+| Bit (hex) | Flag name | Messages enabled |
+|-----------|-----------|-----------------|
+| `0x01` | `DBG_CONNECTIONS` | `device_open` / `device_release` events with open counts |
+| `0x02` | `DBG_READ` | `sdevice_read` entry (requested size) and per-chunk progress |
+| `0x04` | `DBG_WRITE` | `sdevice_write` command parsing (raw bytes, detected command type, parse results) |
+| `0x08` | `DBG_SEED` | seed set and position/seek events (new seed, old seed, old/new position) |
+
+Combine flags with bitwise OR.  For example, `0x03` enables both connections and read debug.
+
+The `write_mode` module parameter (default `0664` = owner/group rw, others read-only) controls who may write control commands to the device.
+
+### Enable debug at module load time
+
+```bash
+sudo insmod ./srandom.ko debug=10        # read + seed/seek debug (0x02 | 0x08)
+sudo insmod ./srandom.ko debug=15        # all debug categories
+```
+
+Or via modprobe after `make install`:
+
+```bash
+echo "options srandom debug=10" | sudo tee /etc/modprobe.d/srandom-debug.conf
+sudo modprobe -r srandom && sudo modprobe srandom
+```
+
+### Enable or change debug at runtime (no reload needed)
+
+```bash
+echo 9 | sudo tee /sys/module/srandom/parameters/debug    # connections + seed/seek
+echo 0 | sudo tee /sys/module/srandom/parameters/debug    # disable all
+```
+
+### View debug output
+
+```bash
+sudo dmesg -w | grep srandom
+# or
+sudo journalctl -k -f | grep srandom
+```
 
 
 License

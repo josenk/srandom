@@ -1,0 +1,16 @@
+Module.symvers
+srandom.ko
+srandom.mod.o
+srandom.o
+srandom.mod.c
+.srandom.ko.cmd
+.srandom.mod.o.cmd
+.srandom.o.cmd
+.tmp_versions/
+modules.order
+srandom.mod
+.srandom.mod.cmd
+.module-common.o
+..module-common.o.cmd
+.modules.order.cmd
+.Module.symvers.cmd
